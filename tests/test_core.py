@@ -340,6 +340,8 @@ def test_worker_outside_the_schedule_takes_nothing_and_freezes_its_tracks(tmp_pa
     queue.create("movies", [{"title": "x", "file": "/x", "duration_ms": 1000, "part_id": 1, "size": 1,
                              "streams": [{"stream_id": 1, "index": 1, "codec": "aac"}]}], FULL.as_dict(), "", "t")
     worker = Worker(config, slots=1)
+    # Establish a healthy heartbeat so this test isolates the schedule's claim gate.
+    worker.publish_heartbeat()
     save_schedule(tmp_path, Schedule(enabled=True, days=[], start="00:00", end="00:00"))   # never open
     worker.refresh_pauses()
     assert worker.off_hours and worker.is_paused("any") and worker.next_tracks(1) == []

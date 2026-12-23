@@ -200,7 +200,10 @@ In each `.env`, replace `ROLE=…` with `COMPOSE_PROFILES=controller` / `worker`
   *added or replaced since/before* window and/or release years and a file limit, choose *full* or
   *quick*, hit **preview** (`p`) to see files, tracks, hours and an ETA at the current worker speed,
   then **queue batch** (`a`). A file counts as added when Radarr/Sonarr *replaced* it too: Plex keeps
-  the movie's original "added" date, but the new file's audio streams are new.
+  the movie's original "added" date, but the new file's audio streams are new. Tracks that already
+  have loudness data are skipped, and so are tracks already queued in a batch that isn't imported
+  yet. Tick **force** to measure tracks again even if they have data; importing that batch then
+  replaces the old values.
 * **batches**: progress of each batch. **Import into plex** (`i`) shows what it's about to write and
   asks first. Also **retry failed** (`t`), **pause / resume** (`s`), **cancel** (`c`, asks first) and
   **delete** (`d`).
@@ -253,6 +256,56 @@ tracks* again. Tracks that succeeded, and the other tracks of the same file, are
 A retried track is measured from its start, since a killed ffmpeg run can't be continued. The error
 says why each one failed: `plex-loudness batches show <batch>`.
 
+### What gets queued, and redoing tracks
+
+Whether a track still needs measuring comes from the Plex database alone: a track has data when its
+`extra_data` holds `ln:loudness`. Checking the whole library is one query (about 2 s for 146,000
+audio tracks) and reads no media. Plex keeps it current by itself:
+
+* **added**: a new file gets new audio-track rows without data;
+* **replaced** (Radarr/Sonarr upgrades): Plex drops the old file's rows and creates new ones for the
+  new file, so the new file shows up as needing data, even though the movie's "added" date is old;
+* **removed**: its rows go, so it drops out.
+
+When you queue (TUI or `queue`), plex-loudness skips:
+
+* tracks that **already have loudness data**, unless you **force** them (`--force`, or the TUI's
+  *force* box). A forced batch remembers it, and importing it **overwrites** the old values.
+* tracks **already in a batch that isn't imported yet** (waiting, running, or measured but not
+  imported), so the same track is never measured twice. Failed tracks, and those in cancelled or
+  imported batches, can be queued again.
+
+To redo particular titles: `plex-loudness check "Alien"` shows each audio track's data,
+then `plex-loudness queue --items <id> --force` (or `--title "Alien" --force`).
+
+### Automatic queueing and importing (off by default)
+
+The controller can keep up with new files by itself. **Nothing automatic runs until you turn it on**,
+and `auto off` turns it all off again:
+
+```bash
+plex-loudness auto                          # show the settings (default: off)
+plex-loudness auto on                       # queue new/replaced files every 6 h
+plex-loudness auto on --interval 12h --library Movies --library "TV Shows"
+plex-loudness auto set --import             # also import finished auto batches into Plex
+plex-loudness auto set --no-import          # import them by hand again
+plex-loudness auto run                      # scan (and import) now
+plex-loudness auto off
+```
+
+* **Scan** (`auto on`): every interval it queues the tracks of files **added or replaced since the last
+  scan** that have no loudness data and aren't queued yet, as a batch named `auto`. The first scan
+  looks back 7 days (`--since 30d` to change that). Older files without data (your backlog) are
+  left to the batches you queue yourself. Each scan also marks tracks in waiting batches whose file
+  has left Plex as *gone*, so workers skip them.
+* **Import** (`--import`): finished `auto` batches are imported with the usual checks (never
+  overwrites data Plex has, skips files that changed since measuring). The Plex database is backed
+  up before the first automatic import of each day. Batches you queue yourself are never imported
+  automatically.
+
+The settings are kept in the shared folder (`auto.json`) and run by the controller container (its
+main process, so the controller has to be running). Workers still follow the [schedule](#schedule).
+
 ### Timeouts
 
 A track is stopped if its ffmpeg makes **no progress for 15 minutes** (`STALL_SECONDS`), which
@@ -282,6 +335,9 @@ plex-loudness status                                   # libraries, batches, wor
 plex-loudness queue --library "TV Shows" --added-since 90d --dry-run
 plex-loudness queue --library Movies --year 1990-1999 --mode quick
 plex-loudness queue --items 12345 67890                # specific Plex items
+plex-loudness queue --title "Alien" --force            # measure again even though it has data
+plex-loudness check "Alien"                            # which audio tracks have loudness data
+plex-loudness auto [on|off|set|run] [--interval 6h] [--import|--no-import]   # off by default
 plex-loudness watch                                    # live text view
 plex-loudness batches [show|pause|resume|cancel|retry|delete] <batch>
 plex-loudness workers [list]                           # each worker's state, CPU, memory, host load

@@ -27,8 +27,9 @@ from textual.widgets import (
 
 from . import __version__
 from .analysis import FULL, QUICK
+from .auto import load_auto
 from .batches import Queue, run_seconds
-from .catalog import Filter, libraries, parse_when, parse_years, preview, select_jobs
+from .catalog import Filter, libraries, parse_when, parse_years, select_jobs, summarize
 from .config import Config
 from .importer import apply_import, plan_import
 from .plexdb import PlexDB
@@ -42,6 +43,14 @@ AMBER = "#ffb02e"
 STATE_STYLE = {"running": f"bold {CYAN}", "queued": VIOLET, "finished": f"bold {MINT}", "imported": "green",
                "cancelled": "grey50", "paused": f"bold {AMBER}"}
 _FIGLET: dict[str, str] = {}
+
+
+def preview_size(db, queue: Queue, flt: Filter) -> tuple[dict, int]:
+    """Files/tracks/hours the filter would queue, and how many tracks are left out as already queued."""
+    queued = queue.queued_streams()
+    size = summarize(select_jobs(db, flt, skip=queued))
+    skipped = sum(len(j["streams"]) for j in select_jobs(db, flt)) - size["tracks"] if queued else 0
+    return size, skipped
 
 
 def human(seconds: float) -> str:
@@ -274,7 +283,7 @@ class LoudnessApp(App):
                 with RadioSet(id="mode"):
                     yield RadioButton("full   exact, same values as Plex", value=True, id="mode-full")
                     yield RadioButton("quick  24×30 s samples, ~0.7 dB off", id="mode-quick")
-                yield Checkbox("include tracks Plex already analysed", id="include-done")
+                yield Checkbox("force: re-measure tracks that already have data (import overwrites)", id="include-done")
                 yield Static("[dim]pick libraries and filters, then preview[/]", id="preview")
                 with Horizontal(classes="buttons"):
                     yield Button("preview", id="preview-btn")
@@ -332,7 +341,7 @@ class LoudnessApp(App):
         bits = [f"v{__version__}", f"plex: {self.db.describe()}",
                 f"{len(alive)} worker{'s' if len(alive) != 1 else ''} · {sum(w.get('slots', 0) for w in alive)} slots",
                 f"{rate:.0f}× real time" if rate else "idle", f"schedule: {self.schedule.status()}",
-                self.config.work_dir]
+                f"auto: {load_auto(self.config.work_dir).describe()}", self.config.work_dir]
         self.query_one("#subtitle", Static).update(Text("  ·  ".join(bits), style="grey62", justify="center"))
 
     def log_line(self, text: str) -> None:
@@ -427,11 +436,13 @@ class LoudnessApp(App):
     @work(thread=True, exclusive=True, group="preview")
     def run_preview(self, flt: Filter, mode) -> None:
         self.call_from_thread(self.show_preview, "[grey62]counting…[/]")
-        size = preview(self.db, flt)
+        size, skipped = preview_size(self.db, self.queue, flt)
         rate = sum(w.get("rate", 0) for w in self.queue.workers() if w["alive"])
         eta = f"\n[grey62]about[/] [bold]{human(size['hours'] * 3600 / rate)}[/] [grey62]at {rate:.0f}×[/]" if rate else ""
         text = (f"[bold {PINK}]{size['files']:,}[/] files  ·  [bold {CYAN}]{size['tracks']:,}[/] tracks  ·  "
                 f"[bold]{size['hours']:,.0f} h[/] audio{eta}\n[grey50]{flt.describe()} · {mode.name}[/]")
+        if skipped > 0:
+            text += f"\n[grey62]{skipped:,} tracks already queued in another batch are left out[/]"
         self.call_from_thread(self.show_preview, text)
 
     def action_queue(self) -> None:
@@ -450,13 +461,15 @@ class LoudnessApp(App):
 
     @work(thread=True, exclusive=True, group="queue")
     def create_batch(self, flt: Filter, mode) -> None:
-        jobs = select_jobs(self.db, flt)
+        jobs = select_jobs(self.db, flt, skip=self.queue.queued_streams())
         tracks = sum(len(j["streams"]) for j in jobs)
         if not tracks:
-            self.call_from_thread(self.log_line, "[yellow]nothing matches that filter[/]")
+            self.call_from_thread(self.log_line, "[yellow]nothing to queue: no tracks match, or they're all queued"
+                                                 " already[/]")
             return
         name = ", ".join(self.library_names.get(s, str(s)) for s in flt.sections) or "all libraries"
-        batch = self.queue.create(name, jobs, mode.as_dict(), flt.describe(), created_by=os.uname().nodename)
+        batch = self.queue.create(name, jobs, mode.as_dict(), flt.describe(), created_by=os.uname().nodename,
+                                  overwrite=flt.include_done)
         self.call_from_thread(self.log_line, f"queued [bold {PINK}]{batch.id}[/]  ·  {len(jobs):,} files  ·  "
                                              f"{tracks:,} tracks  ·  {mode.name}")
         self.call_from_thread(self.action_refresh)
@@ -595,11 +608,14 @@ class LoudnessApp(App):
 
     @work(thread=True, exclusive=True, group="import")
     def plan_batch_import(self, batch) -> None:
-        plan = plan_import(self.db, list(batch.results().values()))
+        plan = plan_import(self.db, list(batch.results().values()), overwrite=batch.overwrite)
         if not plan.statements:
             self.call_from_thread(self.log_line, f"{batch.id}: nothing to import ({plan.describe()})")
             return
-        message = (f"[bold]{batch.id}[/]\n\n{plan.describe()}.\n\n[grey62]The Plex database is backed up first, "
+        message = (f"[bold]{batch.id}[/]\n\n{plan.describe()}.\n\n"
+                   + ("[bold #ffb000]Queued with force: loudness data Plex already has is replaced.[/]\n\n"
+                      if batch.overwrite else "")
+                   + "[grey62]The Plex database is backed up first, "
                    "then written in small transactions while Plex keeps running.[/]")
 
         def answered(yes: bool) -> None:

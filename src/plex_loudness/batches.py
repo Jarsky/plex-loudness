@@ -184,7 +184,7 @@ class Batch:
         for job, stream in self.tracks():
             record = results.get(stream["stream_id"])
             if record is None or record["status"] == "stopped" or (
-                    record["status"] != "ok" and record.get("retry", 0) < retry):
+                    record["status"] == "failed" and record.get("retry", 0) < retry):
                 out.append((job, stream))
         return out
 
@@ -215,11 +215,30 @@ class Batch:
         data = self.data
         data["retry"] = data.get("retry", 0) + 1
         _write_json(self.path / "batch.json", data)
-        failed = [sid for sid, r in self.results().items() if r["status"] != "ok"]
+        failed = [sid for sid, r in self.results().items() if r["status"] == "failed"]
         for sid in failed:
             self.release(sid)
         self.resume()
         return len(failed)
+
+    def mark_gone(self, stream_ids) -> int:
+        """Tracks whose file left Plex (deleted or replaced) since queueing: skip them, don't measure."""
+        now, count = time.time(), 0
+        for sid in stream_ids:
+            self.add_result("controller", {"stream_id": int(sid), "status": "gone", "at": now,
+                                           "retry": self.data.get("retry", 0),
+                                           "error": "file no longer in Plex (deleted or replaced)"})
+            count += 1
+        return count
+
+    @property
+    def overwrite(self) -> bool:
+        """Queued with --force: importing replaces loudness data Plex already has."""
+        return bool(self.data.get("overwrite"))
+
+    @property
+    def auto(self) -> bool:
+        return bool(self.data.get("auto"))
 
     def mark_imported(self, info: dict) -> None:
         _write_json(self.path / "imported.json", dict(info, at=time.time()))
@@ -230,15 +249,16 @@ class Batch:
         by_id = {stream["stream_id"]: job for job, stream in tracks}
         ok = sum(1 for sid, r in results.items() if sid in by_id and r["status"] == "ok")
         failed = sum(1 for sid, r in results.items() if sid in by_id and r["status"] == "failed")
+        gone = sum(1 for sid, r in results.items() if sid in by_id and r["status"] == "gone")
         total_h = sum(job["duration_ms"] for job, _ in tracks) / 3_600_000
         done_h = sum(by_id[sid]["duration_ms"] for sid, r in results.items()
-                     if sid in by_id and r["status"] in ("ok", "failed")) / 3_600_000
+                     if sid in by_id and r["status"] in ("ok", "failed", "gone")) / 3_600_000
         running = len(self.live_claims())
         if self.imported:
             state = "imported"
         elif self.cancelled:
             state = "cancelled"
-        elif ok + failed >= len(tracks):
+        elif ok + failed + gone >= len(tracks):
             state = "finished"
         elif self.paused:
             state = "paused"
@@ -248,9 +268,9 @@ class Batch:
             state = "queued"
         return {"id": self.id, "name": data.get("name", ""), "created": data.get("created", 0),
                 "mode": data.get("mode", {}).get("name", "full"), "filter": data.get("filter", ""),
-                "files": len(data.get("jobs", [])), "tracks": len(tracks), "ok": ok, "failed": failed,
+                "files": len(data.get("jobs", [])), "tracks": len(tracks), "ok": ok, "failed": failed, "gone": gone,
                 "running": running, "hours": total_h, "hours_done": done_h, "state": state,
-                "imported": self.imported}
+                "imported": self.imported, "auto": self.auto, "overwrite": self.overwrite}
 
 
 class Queue:
@@ -283,7 +303,23 @@ class Queue:
         batches = self.batches()
         return batches[-1] if batches else None
 
-    def create(self, name: str, jobs: list[dict], mode: dict, description: str, created_by: str) -> Batch:
+    def queued_streams(self) -> set[int]:
+        """Audio tracks already waiting in, being measured by, or measured in a batch that isn't imported
+        yet. Queueing skips them so nothing is measured twice. Failed and skipped (gone) tracks don't count,
+        and neither do cancelled or imported batches."""
+        out: set[int] = set()
+        for batch in self.batches():
+            if batch.imported or batch.cancelled:
+                continue
+            results = batch.results()
+            for _job, stream in batch.tracks():
+                record = results.get(stream["stream_id"])
+                if record is None or record["status"] in ("ok", "stopped"):
+                    out.add(stream["stream_id"])
+        return out
+
+    def create(self, name: str, jobs: list[dict], mode: dict, description: str, created_by: str,
+               overwrite: bool = False, auto: bool = False) -> Batch:
         self.ensure()
         batch_id = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{slug(name)}"
         path = self.root / batch_id
@@ -292,7 +328,7 @@ class Queue:
         _mkdir(path / "results")
         _write_json(path / "batch.json", {"id": batch_id, "name": name, "created": time.time(),
                                           "created_by": created_by, "mode": mode, "filter": description,
-                                          "retry": 0, "jobs": jobs})
+                                          "retry": 0, "overwrite": overwrite, "auto": auto, "jobs": jobs})
         return Batch(path)
 
     def delete(self, batch: Batch) -> None:

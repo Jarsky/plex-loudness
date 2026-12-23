@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.0
+- **Queueing skips tracks that are already queued.** A track waiting in, running in or measured in a
+  batch that isn't imported yet is left out of new batches (CLI, TUI and auto), so nothing is measured
+  twice. Failed tracks and tracks of cancelled or imported batches can be queued again.
+- **`--force`** (TUI: *force* box) measures tracks again even when they have loudness data, and the
+  batch remembers it: importing it overwrites the old values without needing `import --overwrite`.
+  Replaces `--include-done`, which picked such tracks but then skipped them on import unless you
+  also remembered `--overwrite` (the old name still works).
+- **Automatic queueing and importing, off by default** (`plex-loudness auto`). `auto on` queues files
+  added or replaced since the last scan, every 6 h by default; `--import` also imports finished `auto`
+  batches (database backed up once a day). Your own batches are never imported automatically.
+  Scans also mark tracks whose file left Plex as *gone* so workers skip them. The controller
+  container now runs this loop as its main process; it does nothing while auto is off.
+- **`plex-loudness check <title>`**: each audio track's loudness data straight from the database.
+- **`queue --title`**: match part of a title, show name or file path.
+
 ## 2.3.0
 - **Schedule**: pick the days and hours workers may run (TUI **schedule** button / `h`, or
   `plex-loudness schedule --days mon-thu --from 02:00 --to 10:00`; `schedule off` = 24x7).

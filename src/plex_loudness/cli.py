@@ -17,8 +17,10 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import Mode
+from .auto import daemon as auto_daemon
+from .auto import load_auto, run_once, save_auto
 from .batches import Queue, run_seconds
-from .catalog import Filter, libraries, parse_when, parse_years, preview, resolve_sections, select_jobs
+from .catalog import Filter, libraries, parse_when, parse_years, resolve_sections, select_jobs, stream_extra, summarize
 from .compare import compare, format_report, plex_reference
 from .config import load
 from .importer import apply_import, plan_import, selftest
@@ -42,8 +44,8 @@ def filter_from_args(db: PlexDB, args) -> Filter:
         year_from, year_to = parse_years(args.year or "")
         return Filter(sections=resolve_sections(db, args.library or []), added_since=parse_when(args.added_since),
                       added_before=parse_when(args.added_before), year_from=year_from, year_to=year_to,
-                      items=args.items or [], include_done=args.include_done, limit=args.limit,
-                      newest_first=not args.oldest_first)
+                      items=args.items or [], include_done=getattr(args, "force", False), limit=args.limit,
+                      newest_first=not getattr(args, "oldest_first", False), text=getattr(args, "title", None) or "")
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 
@@ -86,12 +88,14 @@ def print_batches(queue: Queue, limit: int = 15) -> None:
     for batch in batches:
         s = batch.summary()
         print(f"{s['id'][:33]:<34}{s['mode'][:7]:<8}{s['state']:<10}{s['tracks']:>7}{s['ok']:>7}{s['failed']:>7}"
-              f"{s['running']:>8}{s['hours_done']:>5.0f}/{s['hours']:<4.0f}  {s['filter'][:50]}")
+              f"{s['running']:>8}{s['hours_done']:>5.0f}/{s['hours']:<4.0f}  {s['filter'][:50]}"
+              + (f"  ({s['gone']} gone)" if s.get("gone") else ""))
 
 
 def print_workers(queue: Queue) -> None:
     workers = queue.workers()
     print(f"schedule: {load_schedule(queue.work).status()}")
+    print(f"auto: {load_auto(queue.work).status()}")
     if not workers:
         print("No workers have reported in yet.")
         return
@@ -129,17 +133,115 @@ def cmd_queue(config, args) -> int:
         mode = Mode.parse(args.mode, args.samples, args.sample_seconds)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    size = preview(db, flt)
+    queue = Queue(config.work_dir)
+    queued = queue.queued_streams()
+    everything = select_jobs(db, flt)
+    jobs = select_jobs(db, flt, skip=queued)
+    size = summarize(jobs)
+    skipped = sum(len(j["streams"]) for j in everything) - size["tracks"] if queued else 0
     print(f"Selected: {size['files']} files, {size['tracks']} audio tracks, {size['hours']:,.0f} h of audio"
           f" ({flt.describe()}; mode {mode.name})")
+    if not args.force:
+        print("  Tracks that already have loudness data are skipped (--force re-measures them and overwrites on import).")
+    if skipped > 0:
+        print(f"  {skipped} tracks are already queued in a batch that isn't imported yet, so they're left out.")
     if args.dry_run or not size["tracks"]:
         return 0
-    jobs = select_jobs(db, flt)
     names = {row["id"]: row["name"] for row in libraries(db)}
     name = args.name or (", ".join(names[s] for s in flt.sections) if flt.sections else "all libraries")
-    batch = Queue(config.work_dir).create(name, jobs, mode.as_dict(), flt.describe(), created_by=os.uname().nodename)
-    print(f"Queued batch {batch.id}. Workers pick it up within {config.worker.poll_seconds:g}s.")
+    batch = queue.create(name, jobs, mode.as_dict(), flt.describe(), created_by=os.uname().nodename,
+                         overwrite=args.force)
+    print(f"Queued batch {batch.id}{' (forced: import will overwrite existing data)' if args.force else ''}."
+          f" Workers pick it up within {config.worker.poll_seconds:g}s.")
     return 0
+
+
+def cmd_check(config, args) -> int:
+    """Which audio tracks of the matching items have loudness data. One quick database query, no media read."""
+    db = PlexDB(config.plex)
+    flt = filter_from_args(db, args)
+    flt.include_done, flt.limit, flt.text = True, 0, args.title or ""
+    if not (flt.text or flt.items or flt.sections or flt.year_from or flt.year_to or flt.added_since):
+        raise SystemExit("Say what to check: a title, --items, --library, --year or --added-since")
+    jobs = select_jobs(db, flt)
+    if not jobs:
+        print("No matching files")
+        return 1
+    extra = {}
+    ids = [st["stream_id"] for j in jobs for st in j["streams"]]
+    for start in range(0, len(ids), 500):
+        extra.update(stream_extra(db, ids[start:start + 500]))
+    queued = Queue(config.work_dir).queued_streams()
+    shown = jobs[: args.limit or len(jobs)]
+    for job in shown:
+        print(f"{job['title']}  [item {job['item_id']}]  {job['file']}")
+        for st in job["streams"]:
+            data = json.loads(extra.get(st["stream_id"], {}).get("extra_data") or "{}")
+            if "ln:loudness" in data:
+                state = f"loudness {data['ln:loudness']} LUFS, peak {data.get('ln:peak')} dBTP"
+            else:
+                state = "no loudness data" + (" (queued)" if st["stream_id"] in queued else "")
+            print(f"    track {st['index']:<3} {st['codec'] or '?':<7} {st['channels'] or '?'}ch"
+                  f" {st['language'] or '':<4} {state}")
+    if len(shown) < len(jobs):
+        print(f"... and {len(jobs) - len(shown)} more files (--limit 0 shows all)")
+    have = sum(1 for sid in ids if "ln:loudness" in (extra.get(sid, {}).get("extra_data") or ""))
+    print(f"{have}/{len(ids)} audio tracks in {len(jobs)} files have loudness data."
+          " To redo some: plex-loudness queue --items <item> --force")
+    return 0
+
+
+def cmd_auto(config, args) -> int:
+    """Show or change automatic queueing/importing (stored in the shared folder; off by default)."""
+    settings = load_auto(config.work_dir)
+    if args.action == "daemon":
+        return auto_daemon(config)
+    if args.action == "run":
+        if not settings.enabled:
+            print("auto is off: nothing to do (switch it on with `plex-loudness auto on`)")
+            return 0
+        settings = run_once(PlexDB(config.plex), Queue(config.work_dir), config.work_dir, force_scan=True)
+        print(f"auto: {settings.status()}")
+        return 0
+    if args.action == "off":
+        settings.queue = settings.import_ = False
+    elif args.action == "on" or args.interval or args.library or args.since or args.imports is not None:
+        try:
+            if args.interval:
+                settings.interval_hours = parse_hours(args.interval)
+            if args.since:
+                parse_when(args.since)
+                settings.since = args.since
+                settings.last_scan = 0                  # the next scan looks back this far
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        if args.library:
+            settings.libraries = resolve_sections(PlexDB(config.plex), args.library)
+        if args.imports is not None:
+            settings.import_ = args.imports
+        if args.action == "on":
+            settings.queue = True
+    else:
+        print(f"auto: {settings.status()}")
+        return 0
+    save_auto(config.work_dir, settings)
+    print(f"auto: {settings.status()}")
+    if settings.queue and not settings.last_scan:
+        print(f"The first scan runs within a minute and looks back {settings.since}.")
+    return 0
+
+
+def parse_hours(text: str) -> float:
+    """'6h', '30m', '1d' or a number of hours."""
+    text = text.strip().lower()
+    factor = {"m": 1 / 60, "h": 1, "d": 24}.get(text[-1:])
+    try:
+        hours = float(text[:-1]) * factor if factor else float(text)
+    except ValueError:
+        raise ValueError(f"Use an interval like 6h, 30m or 1d, not {text!r}") from None
+    if hours < 0.25:
+        raise ValueError("The interval must be at least 15 minutes")
+    return hours
 
 
 def cmd_batches(config, args) -> int:
@@ -256,7 +358,12 @@ def cmd_watch(config, args) -> int:
 def cmd_import(config, args) -> int:
     db, queue = PlexDB(config.plex), Queue(config.work_dir)
     records, label = load_records(queue, args.source)
-    plan = plan_import(db, list(records.values()), args.allow_sampled, args.overwrite)
+    forced = False
+    if not args.source.endswith(".jsonl"):
+        forced = queue.get(args.source).overwrite
+    plan = plan_import(db, list(records.values()), args.allow_sampled, args.overwrite or forced)
+    if forced and not args.overwrite:
+        print("This batch was queued with --force: existing loudness data is overwritten.")
     print(f"{label}: {plan.describe()}")
     if args.dry_run or not plan.statements:
         if plan.statements:
@@ -336,15 +443,43 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--added-before", metavar="WHEN", help="file added or replaced before (same formats)")
     p.add_argument("--year", metavar="RANGE", help="release year: 2001, 1990-1999, 2010-, -1980")
     p.add_argument("--items", type=int, nargs="+", metavar="ID", help="only these Plex item ids")
+    p.add_argument("--title", metavar="TEXT", help="only titles, show names or file paths containing this")
     p.add_argument("--limit", type=int, default=0, help="at most this many files")
     p.add_argument("--oldest-first", action="store_true", help="default order is newest additions first")
-    p.add_argument("--include-done", action="store_true", help="also tracks Plex already has data for")
+    p.add_argument("--force", action="store_true",
+                   help="re-measure tracks that already have loudness data; importing the batch overwrites it")
+    p.add_argument("--include-done", dest="force", action="store_true", help=argparse.SUPPRESS)  # pre-2.4 name
     p.add_argument("--mode", default="full", choices=["full", "quick", "sampled"],
                    help="full = exact (default); quick = 24x30 s samples, approximate; sampled = custom")
     p.add_argument("--samples", type=int, default=0)
     p.add_argument("--sample-seconds", type=float, default=30)
     p.add_argument("--name", help="batch name (default: library names)")
     p.add_argument("--dry-run", action="store_true", help="only show how much would be queued")
+
+    p = sub.add_parser("check", help="which audio tracks have loudness data (quick, reads only the database)")
+    p.add_argument("title", nargs="?", help="part of a title or file path")
+    p.add_argument("--library", action="append", metavar="NAME|ID")
+    p.add_argument("--items", type=int, nargs="+", metavar="ID", help="Plex item ids")
+    p.add_argument("--year", metavar="RANGE")
+    p.add_argument("--added-since", metavar="WHEN")
+    p.add_argument("--added-before", metavar="WHEN")
+    p.add_argument("--limit", type=int, default=20, help="show at most this many files (0 = all)")
+
+    p = sub.add_parser("auto", help="automatic queueing of new/replaced files and importing (off by default)",
+                       description="auto on: every --interval, queue files added or replaced since the last scan "
+                                   "that have no loudness data and aren't queued yet (batch 'auto'). "
+                                   "--import also imports finished auto batches into Plex (backing the database "
+                                   "up once a day). auto off stops both. Settings live in the shared folder; "
+                                   "the controller container runs them.")
+    p.add_argument("action", nargs="?", default="show", choices=["show", "on", "off", "set", "run", "daemon"],
+                   help="run = scan and import now; daemon = the controller's background loop")
+    p.add_argument("--interval", metavar="6h", help="how often to scan (default 6h)")
+    p.add_argument("--library", action="append", metavar="NAME|ID", help="only these libraries (default: all)")
+    p.add_argument("--since", metavar="WHEN", help="how far the first scan looks back (default 7d)")
+    imp = p.add_mutually_exclusive_group()
+    imp.add_argument("--import", dest="imports", action="store_true", default=None,
+                     help="also import finished auto batches into Plex")
+    imp.add_argument("--no-import", dest="imports", action="store_false", help="import auto batches by hand")
 
     p = sub.add_parser("batches", help="list or manage batches")
     p.add_argument("action", nargs="?", default="list",
@@ -394,7 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"tui": cmd_tui, "libraries": cmd_libraries, "status": cmd_status, "queue": cmd_queue,
-            "batches": cmd_batches, "workers": cmd_workers, "schedule": cmd_schedule, "watch": cmd_watch, "import": cmd_import, "compare": cmd_compare,
+            "batches": cmd_batches, "check": cmd_check, "auto": cmd_auto, "workers": cmd_workers, "schedule": cmd_schedule, "watch": cmd_watch, "import": cmd_import, "compare": cmd_compare,
             "selftest": cmd_selftest, "backup": cmd_backup, "config": cmd_config}
 
 

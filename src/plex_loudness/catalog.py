@@ -25,8 +25,9 @@ class Filter:
     year_from: int | None = None
     year_to: int | None = None
     items: list[int] = field(default_factory=list)     # metadata item ids
-    include_done: bool = False                         # also tracks Plex already has data for
+    include_done: bool = False                         # --force: also tracks Plex already has data for
     limit: int = 0                                     # at most this many files
+    text: str = ""                                     # part of a title, show name or file path
     newest_first: bool = True
 
     def describe(self) -> str:
@@ -39,8 +40,10 @@ class Filter:
             parts.append(f"year {self.year_from or '…'}-{self.year_to or '…'}")
         if self.items:
             parts.append(f"{len(self.items)} chosen items")
+        if self.text:
+            parts.append(f"matching {self.text!r}")
         if self.include_done:
-            parts.append("including analysed")
+            parts.append("forced: re-measuring analysed tracks too")
         if self.limit:
             parts.append(f"first {self.limit} files")
         return ", ".join(parts) or "everything not yet analysed"
@@ -125,6 +128,10 @@ def _where(flt: Filter) -> str:
         where.append(f"{year} >= {int(flt.year_from)}")
     if flt.year_to:
         where.append(f"{year} <= {int(flt.year_to)}")
+    if flt.text:
+        like = "'%" + flt.text.lower().replace("'", "''").replace("%", "").replace("_", "") + "%'"
+        where.append(f"(lower(md.title) LIKE {like} OR lower(COALESCE(gp.title, '')) LIKE {like}"
+                     f" OR lower(mp.file) LIKE {like})")
     return " AND ".join(where)
 
 
@@ -150,8 +157,16 @@ def preview(db: PlexDB, flt: Filter) -> dict:
             "hours": sum((r["duration"] or 0) * r["tracks"] for r in rows) / 3_600_000}
 
 
-def select_jobs(db: PlexDB, flt: Filter) -> list[dict]:
-    """One job per media file, listing the audio streams that need measuring."""
+def summarize(jobs: list[dict]) -> dict:
+    """preview()'s numbers for a list of jobs (after skipping tracks that are already queued)."""
+    return {"files": len(jobs), "tracks": sum(len(j["streams"]) for j in jobs),
+            "hours": sum(j["duration_ms"] * len(j["streams"]) for j in jobs) / 3_600_000}
+
+
+def select_jobs(db: PlexDB, flt: Filter, skip: set[int] | None = None) -> list[dict]:
+    """One job per media file, listing the audio streams that need measuring.
+
+    skip: stream ids to leave out (already queued in another batch); applied before the file limit."""
     rows = db.query(f"""
         SELECT ms.id AS stream_id, ms."index" AS idx, ms.codec, ms.channels, ms.language,
                mp.id AS part_id, mp.file, mp.size, mei.duration, md.id AS item_id, md.title,
@@ -162,6 +177,8 @@ def select_jobs(db: PlexDB, flt: Filter) -> list[dict]:
         ORDER BY {'MAX(' + ADDED + ') OVER (PARTITION BY mp.id) DESC' if flt.newest_first else 'mp.file'}, mp.id, ms."index" """)
     parts: dict[int, dict] = {}
     for row in rows:
+        if skip and row["stream_id"] in skip:
+            continue
         if row["part_id"] not in parts:
             if flt.limit and len(parts) >= flt.limit:
                 continue

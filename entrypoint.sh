@@ -19,7 +19,8 @@ case "$role" in
         if ! docker version >/dev/null 2>&1; then
             echo "  WARNING: no docker socket - the controller needs /var/run/docker.sock mounted to reach Plex"
         fi
-        exec sleep infinity
+        # idle unless `plex-loudness auto on` was run; also stops cleanly on docker stop
+        exec plex-loudness auto daemon
         ;;
     *)
         echo "ROLE must be controller, worker or both (got '$role')" >&2

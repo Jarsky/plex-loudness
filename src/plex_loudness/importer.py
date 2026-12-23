@@ -36,7 +36,9 @@ def plan_import(db: PlexDB, records: list[dict], allow_sampled=False, overwrite=
     plan = ImportPlan()
     usable = []
     for record in records:
-        if record.get("status") != "ok":
+        if record.get("status") == "gone":
+            plan.gone += 1
+        elif record.get("status") != "ok":
             plan.failed += 1
         elif record.get("mode", "full") != "full" and not allow_sampled:
             plan.sampled_skipped += 1

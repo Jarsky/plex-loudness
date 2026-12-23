@@ -111,7 +111,7 @@ def demo_work_dir(root: Path) -> None:
 
 def patch_tui() -> None:
     tui.libraries = lambda db: LIBRARIES
-    tui.preview = lambda db, flt: {"files": 3_212, "tracks": 3_480, "hours": 2_361.0}
+    tui.preview_size = lambda db, queue, flt: ({"files": 3_212, "tracks": 3_480, "hours": 2_361.0}, 0)
     PlexDB.describe = lambda self: "container plex as abc"
 
     def fake_plan(db, records, *args, **kwargs):

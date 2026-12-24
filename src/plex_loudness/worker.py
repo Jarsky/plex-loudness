@@ -81,6 +81,8 @@ class Worker:
         self.only_batch = only_batch
         self.name = config.worker_name
         self.stop = threading.Event()
+        self.heartbeat_ready = threading.Event()
+        self.heartbeat_error = False
         self.lock = threading.Lock()
         self.active: dict[tuple[str, int], dict] = {}
         self.track_stops: dict[tuple[str, int], TrackStop] = {}
@@ -141,13 +143,31 @@ class Worker:
     def is_paused(self, batch_id: str) -> bool:
         return self.self_paused or self.off_hours or batch_id in self.paused_batches
 
+    def publish_heartbeat(self) -> None:
+        status = self.status()
+        try:
+            self.queue.write_worker(self.name, status)
+        except OSError as error:
+            # SSHFS can reconnect without replaying the failed operation. Keep the
+            # thread alive, but do not claim more tracks until writes work again.
+            self.heartbeat_ready.clear()
+            if not self.heartbeat_error:
+                print(f"Heartbeat write failed; pausing new claims and retrying: {error}",
+                      file=sys.stderr, flush=True)
+            self.heartbeat_error = True
+        else:
+            self.heartbeat_ready.set()
+            if self.heartbeat_error:
+                print("Heartbeat writes recovered; new claims can resume", flush=True)
+            self.heartbeat_error = False
+
     def heartbeat(self) -> None:
         while not self.stop.wait(15):
             with self.lock:
                 claims = [(a["batch_path"], a["stream_id"]) for a in self.active.values()]
             for batch_path, stream_id in claims:
                 Batch(batch_path).touch_claim(stream_id)
-            self.queue.write_worker(self.name, self.status())
+            self.publish_heartbeat()
 
     # ---- work
     def measure(self, batch: Batch, job: dict, stream: dict, mode: Mode, retry: int) -> None:
@@ -209,7 +229,7 @@ class Worker:
     def next_tracks(self, free: int) -> list:
         """Claim up to `free` tracks, oldest batch first (none while this worker is paused)."""
         picked = []
-        if self.self_paused or self.off_hours:
+        if self.self_paused or self.off_hours or not self.heartbeat_ready.is_set():
             return picked
         for batch in self.queue.batches():
             if self.only_batch and not batch.id.startswith(self.only_batch):
@@ -221,7 +241,7 @@ class Worker:
             mode, retry = Mode.from_dict(data.get("mode", {})), data.get("retry", 0)
             busy = batch.live_claims()
             for job, stream in pending:
-                if len(picked) >= free:
+                if len(picked) >= free or not self.heartbeat_ready.is_set():
                     return picked
                 if stream["stream_id"] in busy:
                     continue
@@ -230,16 +250,19 @@ class Worker:
         return picked
 
     def run(self) -> int:
-        self.queue.ensure()
         print(f"plex-loudness-worker {__version__} '{self.name}': {self.slots} parallel tracks, "
               f"work dir {self.config.work_dir}, media {self.config.worker.media_root}, "
               f"path map {self.config.worker.path_map or 'auto'}", flush=True)
-        threading.Thread(target=self.heartbeat, daemon=True).start()
-        self.queue.write_worker(self.name, self.status())
+        self.publish_heartbeat()
+        heartbeat = threading.Thread(target=self.heartbeat, daemon=True)
+        heartbeat.start()
         futures: set[concurrent.futures.Future] = set()
         idle_since = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.slots) as pool:
             while not self.stop.is_set():
+                if not self.heartbeat_ready.is_set():
+                    self.stop.wait(2)
+                    continue
                 self.refresh_pauses()
                 self.drop_deleted()
                 futures = {f for f in futures if not f.done()}
@@ -261,7 +284,9 @@ class Worker:
             if self.stop.is_set():
                 print("Stopping: running ffmpeg processes are killed and their tracks released", flush=True)
         self.stop.set()
-        self.queue.write_worker(self.name, self.status())
+        heartbeat.join(timeout=1)
+        if not heartbeat.is_alive():
+            self.publish_heartbeat()
         s = self.status()
         print(f"Done: {s['ok']} ok, {s['failed']} failed, {s['audio_hours']:.1f} h of audio", flush=True)
         return 0

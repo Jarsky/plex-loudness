@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.1
 - **Worker heartbeats survive brief work-dir outages** (#1, thanks @aivanise). A failed heartbeat
   write (NFS or sshfs drop) used to stop the heartbeat for good, so the controller saw a working
   worker as gone. It now retries every 15 s, and claims no new tracks until a write works again;

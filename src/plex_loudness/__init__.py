@@ -1,3 +1,3 @@
 """plex-loudness: fill in Plex's video loudness data with ffmpeg, outside Plex, in parallel."""
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"

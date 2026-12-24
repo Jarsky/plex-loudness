@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- **Worker heartbeats survive brief work-dir outages** (#1, thanks @aivanise). A failed heartbeat
+  write (NFS or sshfs drop) used to stop the heartbeat for good, so the controller saw a working
+  worker as gone. It now retries every 15 s, and claims no new tracks until a write works again;
+  running tracks carry on.
+- A worker that cannot write its heartbeat for 5 minutes with no track running exits with an error
+  instead of waiting forever. With `--once` it exits straight away if the work dir was never writable.
+
 ## 2.4.0
 - **Queueing skips tracks that are already queued.** A track waiting in, running in or measured in a
   batch that isn't imported yet is left out of new batches (CLI, TUI and auto), so nothing is measured

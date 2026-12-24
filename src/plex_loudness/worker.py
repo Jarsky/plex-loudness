@@ -21,6 +21,10 @@ from .config import Config, load
 from .resources import Sampler
 from .schedule import Schedule, load_schedule
 
+# A worker whose heartbeat cannot be written for this long, with no track running, exits with an
+# error instead of waiting forever (a read-only mount or a wrong work dir, not a brief outage).
+HEARTBEAT_GIVE_UP_SECONDS = 300
+
 
 def map_path(path: str, mapping: dict[str, str]) -> str:
     for src in sorted(mapping, key=len, reverse=True):
@@ -83,6 +87,8 @@ class Worker:
         self.stop = threading.Event()
         self.heartbeat_ready = threading.Event()
         self.heartbeat_error = False
+        self.heartbeat_ever_ok = False
+        self.heartbeat_failed_since: float | None = None
         self.lock = threading.Lock()
         self.active: dict[tuple[str, int], dict] = {}
         self.track_stops: dict[tuple[str, int], TrackStop] = {}
@@ -151,15 +157,29 @@ class Worker:
             # SSHFS can reconnect without replaying the failed operation. Keep the
             # thread alive, but do not claim more tracks until writes work again.
             self.heartbeat_ready.clear()
+            if self.heartbeat_failed_since is None:
+                self.heartbeat_failed_since = time.time()
             if not self.heartbeat_error:
                 print(f"Heartbeat write failed; pausing new claims and retrying: {error}",
                       file=sys.stderr, flush=True)
             self.heartbeat_error = True
         else:
             self.heartbeat_ready.set()
+            self.heartbeat_ever_ok = True
+            self.heartbeat_failed_since = None
             if self.heartbeat_error:
                 print("Heartbeat writes recovered; new claims can resume", flush=True)
             self.heartbeat_error = False
+
+    def heartbeat_given_up(self, running: int) -> bool:
+        """True when heartbeat writes have failed too long to keep waiting (never with tracks running).
+
+        With --once the worker gives up at once if it never managed a write: that is a setup problem,
+        not an outage. Otherwise it waits HEARTBEAT_GIVE_UP_SECONDS for the work dir to come back."""
+        if self.heartbeat_ready.is_set() or running or self.heartbeat_failed_since is None:
+            return False
+        limit = 0 if self.once and not self.heartbeat_ever_ok else HEARTBEAT_GIVE_UP_SECONDS
+        return time.time() - self.heartbeat_failed_since >= limit
 
     def heartbeat(self) -> None:
         while not self.stop.wait(15):
@@ -258,9 +278,14 @@ class Worker:
         heartbeat.start()
         futures: set[concurrent.futures.Future] = set()
         idle_since = None
+        gave_up = False
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.slots) as pool:
             while not self.stop.is_set():
                 if not self.heartbeat_ready.is_set():
+                    futures = {f for f in futures if not f.done()}
+                    if self.heartbeat_given_up(len(futures)):
+                        gave_up = True
+                        break
                     self.stop.wait(2)
                     continue
                 self.refresh_pauses()
@@ -285,6 +310,10 @@ class Worker:
                 print("Stopping: running ffmpeg processes are killed and their tracks released", flush=True)
         self.stop.set()
         heartbeat.join(timeout=1)
+        if gave_up:
+            print(f"Giving up: cannot write to the work dir {self.config.work_dir} "
+                  "(check that it is mounted and writable)", file=sys.stderr, flush=True)
+            return 1
         if not heartbeat.is_alive():
             self.publish_heartbeat()
         s = self.status()

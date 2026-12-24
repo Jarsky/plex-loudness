@@ -1,11 +1,9 @@
-"""Run against the patched pinned source on an isolated queue or worker host."""
-
 import errno
 from unittest import TestCase, main
 from unittest.mock import Mock, call, patch
 
 from plex_loudness.config import Config
-from plex_loudness.worker import Worker
+from plex_loudness.worker import HEARTBEAT_GIVE_UP_SECONDS, Worker
 
 
 class HeartbeatTests(TestCase):
@@ -48,6 +46,46 @@ class HeartbeatTests(TestCase):
         self.assertFalse(worker.heartbeat_ready.is_set())
         self.assertEqual(worker.track_stops, {('batch', 1): stop})
         self.assertEqual(stop.mock_calls, [])
+
+    def _failing_worker(self, once):
+        worker = Worker(Config(), 1, once=once)
+        worker.status = Mock(return_value={})
+        worker.queue = Mock()
+        worker.queue.batches.return_value = []
+        worker.queue.write_worker.side_effect = OSError(errno.EIO, 'simulated outage')
+        return worker
+
+    def test_once_gives_up_straight_away_if_the_work_dir_was_never_writable(self):
+        worker = self._failing_worker(once=True)
+        with patch('builtins.print') as log:
+            self.assertEqual(worker.run(), 1)
+        self.assertTrue(any('Giving up' in c.args[0] for c in log.call_args_list))
+
+    def test_brief_outage_keeps_waiting_and_long_one_gives_up(self):
+        worker = self._failing_worker(once=False)
+        worker.heartbeat_ever_ok = True
+        with patch('builtins.print'):
+            worker.publish_heartbeat()
+        self.assertFalse(worker.heartbeat_given_up(0))
+        worker.heartbeat_failed_since -= HEARTBEAT_GIVE_UP_SECONDS
+        self.assertTrue(worker.heartbeat_given_up(0))
+        self.assertFalse(worker.heartbeat_given_up(1))   # never while a track is still running
+
+    def test_once_waits_for_an_outage_after_a_good_start(self):
+        worker = self._failing_worker(once=True)
+        worker.heartbeat_ever_ok = True
+        with patch('builtins.print'):
+            worker.publish_heartbeat()
+        self.assertFalse(worker.heartbeat_given_up(0))
+
+    def test_recovery_clears_the_outage_clock(self):
+        worker = self._failing_worker(once=False)
+        with patch('builtins.print'):
+            worker.publish_heartbeat()
+            worker.queue.write_worker.side_effect = None
+            worker.publish_heartbeat()
+        self.assertIsNone(worker.heartbeat_failed_since)
+        self.assertFalse(worker.heartbeat_given_up(0))
 
 
 if __name__ == '__main__':
